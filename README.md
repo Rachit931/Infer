@@ -122,6 +122,7 @@ Infer aims to optimize and measure:
 - [ ] OpenAI-compatible HTTP API
 - [ ] CLI and PyPI distribution
 - [ ] Benchmarking and performance profiling
+- [ ] MicroServe addition
 
 ## Project Goals
 
