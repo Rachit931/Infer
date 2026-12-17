@@ -8,6 +8,7 @@ import queue
 import random
 import threading 
 import time 
+from typing import OrderedDict
 import uuid 
 
 import numpy as np 
@@ -128,3 +129,43 @@ class Request:
         # excluding the original prompt.    
         return self.token_ids[self.prompt_len:]
 
+class KVCacheManager: 
+
+    def __init__(
+        self, 
+        num_blocks,
+        block_size,
+        enable_caching,
+    ):
+        self.block_size = block_size 
+        self.enable_caching = enable_caching
+
+        # Tracks how many requests are currently using each block. 
+        self.ref_cnt = [0] * num_blocks
+
+        # this maintains the hash associated with each physical KV-cache block 
+        self.block_hash: list[int | None] = [None] * num_blocks
+
+        # this maintains a collection of blocks that are currently available for allocation or reuse. 
+        self.free: OrderedDict[int, None] = OrderedDict(
+            (i, None) for i in range(i, num_blocks)
+        )
+        # OrderedDict is a double linked list, allows for O(1) pop front
+
+        # mapping a prefix hash to the physical KV-Cache block where that prefix is stored. 
+        self.hash_to_block: dict[int, int] = {}
+
+    @property
+    def num_free(self): 
+        return len(self.free)
+
+    def _update_hashes(self, req): 
+        bs = self.block_size 
+        while len(req.block_hashes) < req.num_tokens//bs:
+            i = len(req.block_hashes)
+            parent = req.block_hashes[-1] if req.block_hashes else None 
+            req.block_hashes.append(
+                hash(
+                    (parent, tuple(req.token_ids[i * bs: (i + 1) * bs]))
+                )
+            )
