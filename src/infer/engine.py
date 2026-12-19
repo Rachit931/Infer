@@ -169,3 +169,61 @@ class KVCacheManager:
                     (parent, tuple(req.token_ids[i * bs: (i + 1) * bs]))
                 )
             )
+
+    def find_cached_prefix(self, req): 
+
+        if not self.enable_caching: 
+            return []
+
+        self._update_hashes(req)
+
+        # 
+        max_blocks = (req.num_tokens - 1) // self.block_size 
+
+        hits = []
+        for h in req.block_hashes[:max_blocks]: 
+            b = self.hash_to_block.get(h)
+            if b is None: 
+                break 
+            hits.append(b)
+
+        return hits 
+
+    def allocate(self, req, num_new_tokens, cached): 
+
+        total = (
+            req.num_computed_tokens 
+            + len(cached) + self.block_size
+            + num_new_tokens
+        )
+
+        total_needed_blocks = -(-total // self.block_size)
+
+        need = total_needed_blocks - len(req.block_ids) - len(cached)
+        reclaim = sum(
+            1 for b in cached if self.ref_cnt[b] == 0
+        )
+
+        if need + reclaim > self.num_fre: 
+            return False
+
+        # claiming the cached blocks 
+        for b in cached: 
+            if self.ref_cnt[b] == 0: 
+                del self.free[b]
+            self.ref_cnt[b] += 1 
+            req.block_ids.append(b)
+
+        # now allocating the new blocks 
+        for _ in range(max(need,0)): 
+            b,_ = self.free.popitem(last=False)
+
+            if self.block_hash[b] is not None: 
+                self.hash_to_block.pop(self.block_has[b], None)
+                self.block_hash[b] = None 
+
+            self.ref_cnt[b] = 1 
+            req.block_ids.append(b)
+
+        self._register_full_blocks(req, total)
+        return True
