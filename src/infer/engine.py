@@ -188,7 +188,7 @@ class KVCacheManager:
 
         return hits 
 
-    def allocate(self, req, num_new_tokens, cached): 
+    def allocate(self, req, num_new_tokens, cached=()): 
 
         total = (
             req.num_computed_tokens
@@ -226,3 +226,152 @@ class KVCacheManager:
 
         self.register_full_blocks(req, total)
         return True 
+
+    def _register_full_blocks(self, req, num_tokens): 
+        if not self.enable_caching: 
+            return 
+
+        self.update_hashes(req)
+
+        for i in range(min(num_tokens, req.num_tokens) // self.block_size): 
+            b,h = req.block_ids[i], req.block_hases[i]
+
+            if self.block_hash[b] is None : 
+                self.block_hash[b] = h
+                self.hash_to_block.setdefault(h,b)
+
+    def free_request(self,req): 
+        for b in reversed(req.block_ids): 
+            self.ref_cnt[b] -= 1
+            if self.ref_cnt[b] == 0: 
+                self.free[b] = None 
+        req.block_ids = []
+
+@dataclass
+class ScheduledRequest: 
+    req: Request      # the live request
+    num_computed: int # KV cache present before this forward pass 
+    num_new: int      # how many tokens this forward will process  
+
+    @property 
+    def completes_prompt(self): 
+        """
+        True: This step reaches the end of the current sequence (finish prefill
+              or decode). The sampled next token is real and we append it
+
+        False: Chunked prefill stops mid prompt, you still run those tokens
+               to write KV, but the last positioned sampled token is junk and 
+               we throw it away, the next step continues the prompt
+
+        num_tokens here is len(token_ids) which during prefill is just the prompt, 
+        after a real sample, the scheduler's caller appends a token, so next step 
+        num_tokens grows by 1 and decode is num_new=1
+        """
+        return self.num_computed + self.num_new >= self.req.num_tokens
+
+class Scheduler: 
+
+    def __init__(self, cfg, kv): 
+
+        self.cfg = cfg 
+        self.kv = kv 
+        self.waiting = deque()
+        self.running = []
+
+    def add(self, req): 
+        self.waiting.append(req)
+
+    def has_work(self): 
+        return bool(self.waiting or self.running)
+
+    def schedule(self): 
+
+        budget = self.cfg.max_num_batched_tokens 
+
+        # for each request id, how many tokens will we run in this step
+        plan = {}
+        
+        # evicting doens't mean adding new work
+        preempted = False
+
+        # running request 
+        i = 0
+
+        while i < len(self, running) and budget > 0: 
+
+            # what request 
+            req = self.running[i]
+
+            n = min(req.num_tokens - req.num_computed_tokens, budget)
+
+            while not self.kv.allocate(req,n): 
+                
+                # A B | C
+                victim = self.running.pop()
+
+                self.kv.free_request(victim)
+                victim.num_computed_tokens = 0
+                self.waiting.appendleft(victim)
+                budget += plan.pop(victim.request_id, 0)
+                preempted = True 
+
+                if victim is req: 
+                    break 
+
+            if req not in self.running: 
+                break 
+
+            plan[req.request_id] = n
+            
+            budget -= n 
+            i += 1 
+
+        # currently waiting requests 
+        while (not preempted and self.waiting and budget > 0 and len(self.running) < self.cfg.max_num_seqs): 
+
+            req = self.waiting[0]
+
+            cached = self.kv.find_cached_prefix(req)
+
+            n = min(req.num_tokens - len(cached) * self.cfg.block_size, budget)
+
+            if not self.kv.allocate(req,n,cached):
+                break 
+
+            self.waiting.popleft()
+
+            req.num_computed_tokens = len(cached) * self.cfg.block_size 
+            req.num_cached_tokens = max(req.num_cached_tokens, req.num_computed_tokens)
+
+            self.running.append(req)
+
+            plan[req.request_id] = n 
+            budget -= n
+
+        # emit the batch in running order 
+        batch = []
+        for req in self.running: 
+            if req.request_id in plan: 
+                batch.append(
+                    ScheduledRequest(
+                        req, req.num_computed_tokens, plan[req.request_id]
+                    )
+                )
+
+            req.num_computed_tokens += plan[req.request_id]
+
+        return batch 
+
+    def finish(self, req:Request, reason: str) -> None: 
+        req.finished, req.finish_reason = True, reason 
+        if req in self.running: 
+            self.running.remove(req)
+        elif req in self.waiting: 
+            self.waiting.remove(req)
+        self.kv.free_request(req)
+
+@dataclass 
+class AttnMetadata: 
+    slot_mapping: torch.Tensor #T 
+    query_start_loc: torch.Tensor 
+    cu_seq
